@@ -4,12 +4,12 @@ A Linux C++17 client for downloading BitTorrent v1 torrents.
 
 ## Usage
 
-Build with a C++17 compiler and the OpenSSL development libraries.
+From the repository root, build with CMake, a C++17 compiler, and the OpenSSL development libraries.
 
 ```bash
-cd app_v2
-g++ -std=c++17 *.cpp -pthread -lssl -lcrypto -o torrent
-./torrent /path/to/file.torrent
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+./build/torrent /path/to/file.torrent
 ```
 
 Pass the path to a local `.torrent` file as the argument. Quote paths that contain spaces. Downloaded files are saved in the current directory. To resume, stop the client with Ctrl+C and rerun the same command from the same directory.
