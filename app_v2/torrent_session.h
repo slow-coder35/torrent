@@ -1,6 +1,6 @@
 #ifndef TORRENTSESSION_H
 #define TORRENTSESSION_H
-#define BLOCK_LENGTH 4096
+#include "download_config.h"
 #define MAX_CONNECTIONS_PER_THREAD 50
 
 
@@ -10,6 +10,10 @@
 #include"peer_info.h"
 #include <mutex>
 #include <list>
+#include <iomanip>
+#include <cmath>
+#include <deque>
+#include <sstream>
 #include"piecemanager.h"
 #include <thread>
 #include<sys/epoll.h>
@@ -45,30 +49,38 @@ class torrent_session{
     
     
     public:
-        torrent_session(std::shared_ptr<torrent> metadata):metadata(metadata),piece_manager(metadata->total_pieces()){
+        torrent_session(std::shared_ptr<torrent> metadata):metadata(metadata),filemanager(metadata->file_list(),this),
+            piece_manager(metadata->total_pieces(),metadata,filemanager){
             t=this;
             peer_id=generate_binary_peer_id();
             client=trackerclient(metadata,peer_id);
             // mbitfield.bitfield.resize(metadata->total_pieces());
-            filemanager=file_manager(metadata->file_list(),this);
         }
 
 
-        std::atomic<uint64_t> downloaded_bytes{0};
+        void record_download(int fd, uint64_t bytes) {
+            {
+                std::lock_guard<std::mutex> guard(download_rates_lock);
+                downloaded_by_fd[fd] += bytes;
+            }
+            if (piece_manager.completed_bytes() == metadata->total_size()) {
+                torrent_complete.store(true);
+            }
+        }
         uint32_t downloaded_num{0};  //can change logic for it when i add pause stop force start maybe a function to get the count when required or sstarting a new seession
         
         std::atomic<bool> torrent_complete=false;
-        piecemanager piece_manager;
 
         // bit_f mbitfield;
         std::mutex bitfield_lock;    //rename to active pieces others are not needed anymore 
 
         std::atomic<uint32_t> downloaded_piece_count{0};
         std::mutex active_pieces_lock;
-        std::map <int,activepiece> active_pieces;
+
         std::shared_ptr<torrent> metadata;
         std::string peer_id;
         file_manager filemanager;
+        piecemanager1 piece_manager;
 
     //pass it to torrent header for processing and giving out metadata  //donr
         
@@ -82,11 +94,29 @@ class torrent_session{
     
 
     void start(){
+        const auto window = download_config::request_window();
+        std::clog << "[+0s] Block size: " << download_config::block_bytes
+                  << " bytes | Request window: " << window
+                  << " | Max in flight per peer: "
+                  << uint64_t{window} * download_config::block_bytes << " bytes\n";
+
+        const auto existing = piece_manager.verify_existing_pieces();
+        std::clog << "Startup check: " << existing << '/' << metadata->total_pieces()
+                  << " pieces verified on disk\n";
+
+        if (existing == metadata->total_pieces()) {
+            torrent_complete.store(true);
+            return;
+        }
+
         get_clients();
-        epoll_fd=epoll_create1(0);
+        epoll_fd = epoll_create1(0);
+        if (epoll_fd == -1) {
+            throw std::runtime_error("Unable to create the connection poller");
+        }
         worker0.start();
         worker1.start();
-        std::thread monitor_thread(&torrent_session::speed_monitor,this);
+        monitor_thread = std::thread(&torrent_session::speed_monitor, this);
 
         get_connections1();
    
@@ -116,7 +146,7 @@ class torrent_session{
     //     return i;
     // }
 
-    int get_connections1(){
+    void get_connections1(){
         //make it 100 at a time
     
         std::vector<epoll_event> events;
@@ -151,7 +181,6 @@ class torrent_session{
                             current.type = CommandType::add;
                             epoll_ctl(epoll_fd, EPOLL_CTL_DEL, p->sockfd(), nullptr);
                             current.peer_connection = std::move(p);
-                            std::cout << " peer sent to worker\n";
 
                             if (worker0.count() == worker1.count() && worker1.count() == MAX_CONNECTIONS_PER_THREAD)
                             {
@@ -178,7 +207,7 @@ class torrent_session{
         //vector for now
 
 
-        int n=epoll_wait(epoll_fd,events.data(),events.size(),-1);
+        int n=epoll_wait(epoll_fd, events.data(), events.size(), 100);
 
         for(int i=0;i<n;i++){
             int fd=events[i].data.fd;        //socketfd
@@ -207,7 +236,6 @@ class torrent_session{
                 command current;
                 current.type = CommandType::add;
                 current.peer_connection = std::move(peer);
-                std::cout << " peer sent to worker\n";
 
                 if(worker0.count()==worker1.count() && worker1.count()==MAX_CONNECTIONS_PER_THREAD){
                     //prune some inactive threads 
@@ -230,12 +258,22 @@ class torrent_session{
 
 
 
-    void wait_to_finish(){        
-        
-        worker0.stop();
-        worker1.stop();
-        worker0.join();
-        worker1.join();
+    void wait_to_finish()
+    {
+        if (monitor_thread.joinable()) {
+            worker0.stop();
+            worker1.stop();
+            worker0.join();
+            worker1.join();
+            monitor_thread.join();
+            peer_connections.clear();
+            close(epoll_fd);
+            epoll_fd = -1;
+        }
+
+        std::clog << "Download complete | " << metadata->total_pieces()
+                  << " pieces verified | " << piece_manager.completed_bytes()
+                  << " bytes verified on disk\n";
     }
 
     void get_clients(){
@@ -257,7 +295,8 @@ class torrent_session{
     std::list<std::thread> threads;
     worker worker0,worker1;
     int count0{0},count1{0};
-    int epoll_fd;
+    int epoll_fd{-1};
+    std::thread monitor_thread;
     
 
 
@@ -266,33 +305,70 @@ class torrent_session{
 
 
 
+    std::mutex download_rates_lock;
+    std::map<int, uint64_t> downloaded_by_fd;
+
     void speed_monitor()
-{
-    uint64_t previous = 0;
-
-    while (!t->torrent_complete)
     {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        auto previous = started;
+        std::deque<std::pair<uint64_t, double>> recent_samples;
 
-        uint64_t current =
-            t->downloaded_bytes.load(std::memory_order_relaxed);
+        while (!torrent_complete) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
 
-        uint64_t delta = current - previous;
-        previous = current;
+            std::map<int, uint64_t> sample;
+            {
+                std::lock_guard<std::mutex> guard(download_rates_lock);
+                sample.swap(downloaded_by_fd);
+            }
 
-        double mibps = delta / (1024.0 * 1024.0);
-        double mbps  = delta * 8.0 / 1'000'000.0;
+            const auto now = Clock::now();
+            const double seconds = std::chrono::duration<double>(now - previous).count();
+            previous = now;
 
-        std::clog << "Download: "
-                  << mibps << " MiB/s ("
-                  << mbps << " Mbps)\n";
+            uint64_t bytes = 0;
+            for (const auto& entry : sample) {
+                bytes += entry.second;
+            }
+
+            const double kib_per_second = 1.0 / (1024.0 * seconds);
+            std::ostringstream line;
+            line << std::fixed << std::setprecision(1)
+                 << "[+" << std::chrono::duration<double>(now - started).count()
+                 << "s] Download: " << bytes * kib_per_second << " KiB/s"
+                 << " | " << sample.size() << " sending peers";
+            for (const auto& [fd, peer_bytes] : sample) {
+                line << " | FD " << fd << ": " << peer_bytes * kib_per_second << " KiB/s";
+            }
+            recent_samples.emplace_back(bytes, seconds);
+            if (recent_samples.size() > 10) {
+                recent_samples.pop_front();
+            }
+
+            uint64_t recent_bytes = 0;
+            double recent_seconds = 0;
+            for (const auto& [sample_bytes, duration] : recent_samples) {
+                recent_bytes += sample_bytes;
+                recent_seconds += duration;
+            }
+
+            const auto total = metadata->total_size();
+            const auto remaining = total - std::min(total, piece_manager.completed_bytes());
+            if (remaining == 0) {
+                line << " | ETA 0s";
+            } else if (recent_bytes == 0) {
+                line << " | ETA --";
+            } else {
+                const auto eta = static_cast<uint64_t>(std::ceil(
+                    static_cast<double>(remaining) / recent_bytes * recent_seconds));
+                line << " | ETA " << eta / 3600 << 'h' << ' '
+                     << (eta / 60) % 60 << 'm' << ' ' << eta % 60 << 's';
+            }
+            std::clog << line.str() << '\n';
+        }
     }
-}
-
-
-
-  
-
 
 };
 

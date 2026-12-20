@@ -12,6 +12,7 @@
 #include<mutex>
 #include<chrono>
 #include<deque>
+#include <set>
 
                  //have to figure oiut why is it needed even after include torrent_session.h
 class torrent_session;
@@ -47,11 +48,15 @@ class peerconnection{
 
         void send_handshake(const std::string& self_peer_id);
         void flush_send_buffer();
+        void request_piece();
+        bool disconnected() const { return disconnected_; }
 
     private:
         peerinfo p;
         std::shared_ptr<torrent> torr;
 
+        std::set<std::pair<uint32_t, uint32_t>> pending_blocks;
+        std::chrono::steady_clock::time_point last_window_sample{};
 
         std::deque<pending_messages> send_queue;
         std::mutex send_que_mtx;
@@ -60,8 +65,7 @@ class peerconnection{
        
         // long long int current_piece{-1};  //ill come back to this it was pvt for some reason  //idk about the edge condidtions from implicit conversion of uint32_t to long long int 
         //maybe get a flag to piece or not if i encounter that
-        torrent_session* t;
-        int outstanding_requests{0};
+        torrent_session* t{nullptr};
         std::string buf;
         bool handshake{false};
         std::chrono::milliseconds last_recv{0};
@@ -71,7 +75,8 @@ class peerconnection{
         bool mchoking{true};
         bool pchoking{true};
 
-        int sock_fd;
+        int sock_fd{-1};
+        bool disconnected_{false};
         bool alive_{false};
     
         
@@ -90,7 +95,6 @@ class peerconnection{
     void process_message(const std::string& msg);
    
     
-    void request_piece();
     std::string req_msg();
 
 };

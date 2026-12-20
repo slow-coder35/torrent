@@ -25,6 +25,7 @@ public:
         }
     }
 
+    bool read_piece(uint32_t piece, std::string& buffer) const;
     int write_piece(uint32_t piece, const std::vector<char> &buffer);
     
 private:

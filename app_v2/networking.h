@@ -199,25 +199,7 @@ inline ConnectResult connect_to_host_non_blocking(peerinfo& peer)
         }
 
         int ret = connect(sockfd, p->ai_addr, p->ai_addrlen);
-        std::cout<<"reached\n";
         int connect_errno = errno; // save immediately
-
-        std::cerr << "connect ret = " << ret
-                  << " errno = " << connect_errno
-                  << " (" << strerror(connect_errno) << ")\n";
-
-        if (ret == 0)
-        {
-            // instant connection
-        }
-
-        if (ret == -1 && connect_errno == EINPROGRESS)
-        {
-            // normal nonblocking connection
-        }
-
-        std::cerr << "actual connect failure: "
-                  << strerror(connect_errno) << '\n';
 
         if (ret == 0) {
             // Connected instantly
@@ -229,7 +211,7 @@ inline ConnectResult connect_to_host_non_blocking(peerinfo& peer)
             };
         }
 
-        if (errno == EINPROGRESS) {
+        if (connect_errno == EINPROGRESS) {
             // Connection still happening
             freeaddrinfo(results);
 

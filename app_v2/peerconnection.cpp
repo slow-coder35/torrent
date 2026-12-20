@@ -1,5 +1,7 @@
 
 
+#include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -11,17 +13,17 @@
 peerconnection::~peerconnection()
 {   
 
-    if(!pbitfield.bitfield.empty()){
-    for (uint32_t i = 0; i < t->metadata->total_pieces(); i++)
-    {
-        if (pbitfield.has(i))
-        {
-            t->piece_manager.decrease(i);
+    for (const auto& [piece, block] : pending_blocks) {
+        t->piece_manager.release_block(block, piece);
+    }
+    for (uint32_t i = 0; i < pbitfield.bitfield.size(); ++i) {
+        if (pbitfield.has(i)) {
+            t->piece_manager.remove(i);
         }
     }
-}
-
-    close(sock_fd);
+    if (sock_fd >= 0) {
+        close(sock_fd);
+    }
 
 }
 
@@ -56,15 +58,14 @@ bool peerconnection::recieve_handshake()
     int recv_status = recv_s(sock_fd, reply, 68);
     if (recv_status != 68)
     {
-        close(sock_fd);
-        // reply dosent match unsuccessful connection
-        return -1;
+        disconnected_ = true;
+        return false;
     }
 
     if (reply.substr(28, 20) != torr->info_hash())
     {
-        close(sock_fd);
-        return -1;
+        disconnected_ = true;
+        return false;
     }
     p.id = reply.substr(48, 20);
         alive_ = true;
@@ -112,26 +113,18 @@ void peerconnection::on_recv()
     while (true)
     {   
 
-        if(!handshake){
-            std::vector<char> temp(100);
-            int n=recv(sock_fd,temp.data(),temp.size(),0);
-            if(n>0)buf.append(temp.data(),n);
-            if(buf.size()>=68){
-                std::string reply{buf.begin(),buf.begin()+68};
-                buf.erase(0,68);
-                if (reply.substr(28, 20) != torr->info_hash())
-                {
-                    close(sock_fd);
-                    alive_=false;
-                    return ;
-                }
-                p.id = reply.substr(48, 20);
-                alive_ = true;
-                handshake=true;
+        if (!handshake && buf.size() >= 68) {
+            if (buf.substr(28, 20) != torr->info_hash()) {
+                disconnected_ = true;
+                return;
             }
+            p.id = buf.substr(48, 20);
+            buf.erase(0, 68);
+            alive_ = true;
+            handshake = true;
         }
 
-        if (buf.size() >= 4)
+        if (handshake && buf.size() >= 4)
         {
 
             uint32_t len;
@@ -139,12 +132,12 @@ void peerconnection::on_recv()
             len = ntohl(len);
 
             // Do we have the whole message?
-            if (buf.size() >= 4 + len)
+            if (buf.size() - 4 >= len)
             {
                 std::string msg = buf.substr(4, len);
 
                 // Remove the processed message from the buffer
-                buf.erase(0, 4 + len);
+                buf.erase(0, size_t{4} + len);
 
                 process_message(msg);
 
@@ -161,6 +154,7 @@ void peerconnection::on_recv()
         if (n == 0)
         {
             // Peer closed the connection
+            disconnected_ = true;
             alive_ = false;
             
             // close the connection
@@ -168,7 +162,7 @@ void peerconnection::on_recv()
             //destroy the threadaswell
 
         }
-        else if (n == -1 && (errno == EAGAIN || EWOULDBLOCK))
+        else if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK))
         {
             // nothing more rn consume the stream then push the message back
             break;
@@ -176,7 +170,9 @@ void peerconnection::on_recv()
         else if (n == -1)
         {
             // close the peer
+            if (errno == EINTR) continue;
             perror("recv");
+            disconnected_ = true;
             alive_=false;
             break;
         }
@@ -249,7 +245,7 @@ void peerconnection::recieve_not_intrested()
 
 void peerconnection::recieve_bitfeild(const std::string &msg)
 {
-    // pbitfield.bitfield.assign(msg.begin()+1,msg.end());\
+    if (msg.size() - 1 != (uint64_t{torr->total_pieces()} + 7) / 8) return;
 
     pbitfield.bitfield.resize(torr->total_pieces());
 
@@ -261,9 +257,10 @@ void peerconnection::recieve_bitfeild(const std::string &msg)
         int bit = 7 - (i % 8);
 
         bool has_piece = msg[1 + byte] & (1 << bit);
-        pbitfield.bitfield[i].status = piece::downloaded;
-        pbitfield.bitfield[i].id = i;
-        t->piece_manager.add(i);
+        if (has_piece && !pbitfield.has(i)) {
+            pbitfield.set(i);
+            t->piece_manager.add(i);
+        }
     }
     // compare our bitfeilds and set mintrested if he has peices we dont have
 
@@ -287,11 +284,16 @@ void peerconnection::recieve_bitfeild(const std::string &msg)
 void peerconnection::recieve_have(const std::string &msg)
 {
 
+    if (msg.size() != 5) return;
     uint32_t piece_index;
     std::memcpy(&piece_index, msg.data() + 1, sizeof(piece_index));
     piece_index = ntohl(piece_index);
-    pbitfield.set(piece_index);
-    t->piece_manager.add(piece_index);
+    if (piece_index >= torr->total_pieces()) return;
+    pbitfield.bitfield.resize(torr->total_pieces());
+    if (!pbitfield.has(piece_index)) {
+        pbitfield.set(piece_index);
+        t->piece_manager.add(piece_index);
+    }
 }
 
 void peerconnection::recieve_request(const std::string &msg)
@@ -310,179 +312,72 @@ void peerconnection::recieve_request(const std::string &msg)
     // send chunk after finding it in the file
 }
 
-void peerconnection::request_piece(){
 
-    if(t->torrent_complete) return ;
+void peerconnection::request_piece()
+{
+    if (!handshake || disconnected_ || pchoking || pbitfield.bitfield.empty() ||
+        t->torrent_complete) return;
 
-    if(!pchoking){
-        
-        if(current_piece==-1){
-        std::scoped_lock lock(t->active_pieces_lock,t->piece_manager.mtx);
+    const auto request_limit = download_config::request_window();
+    static const bool trace_window = std::getenv("TORRENT_TRACE_WINDOW") != nullptr;
 
-            //acquire piecefrom piecemanager
-            auto p=t->piece_manager.get_piece_unlocked(pbitfield);
-            if(p.has_value()){
-                current_piece=p.value();
-            }
-            else{
-                return;
-            }    
-            t->piece_manager.set_downloading_unlocked(current_piece);
-            t->active_pieces.emplace(current_piece,activepiece(current_piece,torr->piece_length()));
-            std::cout<<"here at 332\n";
-            t->active_pieces.at(current_piece).buffer.resize(current_piece == t->metadata->total_pieces() - 1 ? t->metadata->total_size() - current_piece * t->metadata->piece_length() : t->metadata->piece_length()
-
-                );
-                std::cout<<"here at 336\n";
-        }
-        //
-        {
-        std::scoped_lock lock(t->active_pieces_lock ,send_que_mtx);
-        if(current_piece!=-1 && !t->active_pieces.at(current_piece).block_manager.asked_all){
-            pending_messages msg;
-            writer temp;
-
-            temp.write_str(req_msg());
-            msg.add(temp);
-                msg.process="requesting piece\n";
-                send_queue.push_back(msg);
-                outstanding_requests++;
-            
+    if (trace_window) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_window_sample >= std::chrono::seconds(1)) {
+            last_window_sample = now;
+            std::clog << "FD[" << sock_fd << "] pending before refill "
+                      << pending_blocks.size() << '/' << request_limit << '\n';
         }
     }
-        
-        if(outstanding_requests<40 && !t->active_pieces.at(current_piece).block_manager.asked_all) request_piece();
+
+    while (pending_blocks.size() < request_limit) {
+        const auto reservation = t->piece_manager.get_block(pbitfield);
+        if (!reservation) break;
+
+        const auto [piece, block] = *reservation;
+        pending_blocks.insert(*reservation);
+
+        const uint32_t begin = block * download_config::block_bytes;
+        const uint64_t offset = uint64_t{piece} * torr->piece_length() + begin;
+        const auto length = std::min<uint64_t>({download_config::block_bytes,
+            torr->piece_length() - begin, torr->total_size() - offset});
+
+        writer message;
+        message.write_32(13);
+        message.write_8(6);
+        message.write_32(piece);
+        message.write_32(begin);
+        message.write_32(length);
+        pending_messages msg;
+        msg.add(message);
+
+        std::lock_guard<std::mutex> guard(send_que_mtx);
+        send_queue.push_back(std::move(msg));
     }
-    else {
-        //close_conection
-    }
-
-
-
 }
-
-
-
-
-std::string peerconnection::req_msg()
-{
-    
-    uint32_t begin, blen;
-    {
-        // std::lock_guard<std::mutex> guard(t->bitfield_lock); redundant as i always ceertainly lock this in the caller request_piece 
-
-        uint32_t offset = t->active_pieces.at(current_piece).block_manager.get_next_block()*BLOCK_LENGTH; // block_idx*block_length
-        begin=offset;
-        blen = std::min(BLOCK_LENGTH, static_cast<int>(t->active_pieces.at(current_piece).piece_length - offset));
-    }
-
-    writer message;
-    message.write_32(13);
-    message.write_8(6);
-    message.write_32(current_piece);
-    message.write_32(begin);
-    message.write_32(blen);
-
-    return std::string(message.value().begin(), message.value().end());  //redundant letsee
-}
-
-bool verify_piece(uint32_t piece,  torrent_session *t)
-{
-
-    std::lock_guard<std::mutex> guard(t->bitfield_lock);
-    std::string expected_hash = t->metadata->sha1_piece(piece);
-
-    std::string obtained_hash = t->active_pieces.at(piece).hash();
-
-    if (expected_hash == obtained_hash){
-        return true;
-    }
-    return false;
-
-    //i have to announce to all my peer that i have the piece aswell
-
-}
-
-
 
 void peerconnection::recieve_peice(const std::string &msg)
 {
-
-    outstanding_requests--;
+    if (msg.size() < 9) return;
 
     uint32_t piece, begin;
-    
-    
-
     std::memcpy(&piece, msg.data() + 1, 4);
     std::memcpy(&begin, msg.data() + 5, 4);
-
     piece = ntohl(piece);
-    
-    // std::cout
-    // << "[fd=" << sock_fd
-    // << "] PIECE "
-    // << piece
-    // << " begin=" << begin
-    // << '\n';
-    // begin = ntohl(begin);
+    begin = ntohl(begin);
+    if (begin % download_config::block_bytes != 0) return;
 
-    int block_idx=(piece*t->metadata->piece_length()-begin)/BLOCK_LENGTH;
-    std::cout <<"here"<<std::endl;
-    
-    std::lock_guard<std::mutex> guard(t->active_pieces_lock);
-    auto &ap = t->active_pieces.at(piece);
-    
-    memcpy(ap.buffer.data() + begin, msg.data() + 9, msg.length() - 9);
-    
-    
-    t->downloaded_bytes.fetch_add(
-    msg.length()-9,
-    std::memory_order_relaxed
-);
+    const auto pending = pending_blocks.find({piece, begin / download_config::block_bytes});
+    if (pending == pending_blocks.end()) return;
 
+    const uint64_t offset = uint64_t{piece} * torr->piece_length() + begin;
+    const auto length = std::min<uint64_t>({download_config::block_bytes,
+        torr->piece_length() - begin, torr->total_size() - offset});
+    if (msg.size() - 9 != length) return;
 
-  
-    ap.block_manager.mark_block(block_idx);
-    if (ap.block_manager.complete)
-    {
-        if (verify_piece(piece, t))
-        {
-            // write it to its file
-            t->filemanager.write_piece(piece, ap.buffer);
-            ap.verified = true;
-            
-            // update the original beitfield and erase the piece from
-            {
-                std::cout << current_piece <<": verified"<<std::endl;
-                // std::lock_guard<std::mutex> guard(t->bitfield_lock);
-                std::scoped_lock lock(t->bitfield_lock,t->piece_manager.mtx);
-                t->piece_manager.set_mbitfield_unlocked(piece);
-                t->downloaded_piece_count++;
-                std::clog<<"downloaded pieces :"<<t->downloaded_piece_count<<"/"<<t->metadata->total_pieces()<<std::endl;
-                if(t->downloaded_piece_count==t->metadata->total_pieces()) t->torrent_complete=true;
-                // flush the piece related variables back to default or just destroy the active piece
-                t->active_pieces.erase(piece);
-                std::cout <<"erased_piece:"<< piece<<std::endl;
-
-                
-                // std::cout << "recieved_piece:" << piece << '\n';
-            }
-            current_piece=-1;
-        }
-        else
-        {
-            // remove it from active piece free the memory from downloading to to_download
-            std::scoped_lock lock(t->bitfield_lock,t->piece_manager.mtx);
-            std::cout <<"i was here\n"<<std::endl;
-            t->active_pieces.erase(piece);
-            t->piece_manager.unset_bitfield_unlocked(piece);
-            current_piece=-1;
-        }
-
-    }
-
-    request_piece();
+    t->piece_manager.write_to_piece(msg, piece, begin);
+    pending_blocks.erase(pending);
+    t->record_download(sock_fd, length);
 }
 
 void peerconnection::recieve_cancel(const std::string &msg)
@@ -500,19 +395,20 @@ void peerconnection::flush_send_buffer(){
     if(send_queue.empty()) return;
     auto& curr=send_queue.front();
     
-    int s=send(sock_fd, curr.data.data()+curr.sent, curr.data.size()-curr.sent, 0);
+    int s=send(sock_fd, curr.data.data()+curr.sent, curr.data.size()-curr.sent, MSG_NOSIGNAL);
     if(s==-1){
         if(errno==EAGAIN || errno==EWOULDBLOCK){
         return ;
         }
         else {
-            //close the peer connection
+            if (errno == EINTR) continue;
+            disconnected_ = true;
+            return;
         }
 
     }
     curr.sent+=s;
     if(curr.sent==curr.data.size()){
-        std::cout << "FD["<<sock_fd<<"] " <<curr.process<< std::endl;
         send_queue.pop_front();
     }
 

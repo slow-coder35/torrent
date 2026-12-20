@@ -1,256 +1,54 @@
 # BitTorrent Client
 
-A BitTorrent client implemented from scratch in modern C++. This project implements the core BitTorrent protocol, including `.torrent` file parsing, tracker communication, peer connections, piece downloading, and file reconstruction without relying on external BitTorrent libraries.
+A Linux C++17 BitTorrent v1 download client with nonblocking TCP, two epoll workers, and shared piece scheduling. It downloads blocks from multiple peers in parallel, verifies SHA-1 piece hashes before writing, and resumes by checking files already on disk.
 
-> **Status:** Under Active Development
+## Build and run
 
----
-
-## Features
-
-### Torrent Parsing
-- Parse `.torrent` files
-- Recursive bencode decoder
-- Extract torrent metadata
-- Compute SHA-1 info hash
-- Support for single-file torrents
-
-### Tracker Communication
-- HTTP tracker support
-- Tracker announce requests
-- Compact peer list parsing
-- Peer discovery
-
-### Peer Protocol
-- TCP peer connections
-- BitTorrent handshake
-- Bitfield processing
-- HAVE message handling
-- Interested / Not Interested
-- Choke / Unchoke handling
-- Piece requests
-- Piece reception
-
-### Download Engine
-- Piece management
-- Block-based downloading
-- Random-access file writing using `pwrite`
-- Multi-threaded peer communication
-- Placeholder file creation
-
----
-
-## Project Structure
-
-```
-.
-├── main.cpp
-├── torrent.cpp
-├── torrent.h
-├── torrent_session.cpp
-├── torrent_session.h
-├── peerconnection.cpp
-├── peerconnection.h
-├── tracker_client.cpp
-├── tracker_client.h
-├── bencode.cpp
-├── bencode.h
-├── file_io.cpp
-├── file_io.h
-├── misc.cpp
-├── misc.h
-└── README.md
-```
-
----
-
-## Download Workflow
-
-```
-                +----------------+
-                | .torrent file  |
-                +--------+-------+
-                         |
-                         v
-                Parse Bencode Data
-                         |
-                         v
-                Extract Metadata
-                         |
-                         v
-               Generate Info Hash
-                         |
-                         v
-                Contact Tracker
-                         |
-                         v
-               Receive Peer List
-                         |
-                         v
-             Connect to Available Peers
-                         |
-                         v
-               BitTorrent Handshake
-                         |
-                         v
-              Receive Peer Bitfield
-                         |
-                         v
-               Send Interested Message
-                         |
-                         v
-               Wait for Unchoke Message
-                         |
-                         v
-                 Request Piece Blocks
-                         |
-                         v
-                 Receive Piece Data
-                         |
-                         v
-                  Write Data to File
-                         |
-                         v
-               Repeat Until Complete
-```
-
----
-
-## Supported Messages
-
-| Message | Status |
-|----------|--------|
-| Handshake | done|
-| Keep Alive | done|
-| Choke | done |
-| Unchoke | done |
-| Interested | done |
-| Not Interested | done |
-| Have | done |
-| Bitfield | done |
-| Request | done |
-| Piece | done |
-| Cancel | wip |
-
----
-
-## Technologies Used
-
-- **Language:** C++20
-- **Networking:** POSIX Sockets
-- **Hashing:** OpenSSL SHA-1
-- **Multithreading:** `std::thread`
-- **Build System:** CMake
-
----
-
-## Building
-
-### Using CMake
+Requires Linux, a C++17 compiler, and OpenSSL development headers and libraries.
 
 ```bash
-git clone https://github.com/<username>/torrent-client.git
+cd app_v2
+g++ -std=c++17 *.cpp -pthread -lssl -lcrypto -o torrent
 
-cd torrent-client
-
-mkdir build
-cd build
-
-cmake ..
-make
+curl -fL https://archive.org/download/BigBuckBunny_124/BigBuckBunny_124_archive.torrent \
+  -o BigBuckBunny_124_archive.torrent
+./torrent BigBuckBunny_124_archive.torrent
 ```
 
-### Using g++
+Files are written relative to the current directory. Stop with Ctrl+C and rerun the same command to verify and reuse completed pieces. The client prints `Download complete` and exits after verifying the entire torrent. The [Big Buck Bunny archive torrent](https://archive.org/details/BigBuckBunny_124) is the multi-file test fixture.
 
-```bash
-g++ *.cpp -pthread -lssl -lcrypto -o torrent
+## Download architecture
+
+- **Tracker and peer handshake.** Tracker discovery supplies peer endpoints. The client establishes nonblocking TCP connections, exchanges BitTorrent handshakes, and checks the peer's info hash.
+- **epoll workers and parallel downloads.** A connection loop handles pending TCP connects and hands established peers to two epoll workers. The workers handle peer messages, queue block requests, and feed the shared PieceManager.
+- **Rarest-first piece selection.** PieceManager prioritizes available blocks from already-active pieces. When opening a new piece, it chooses the rarest available piece the peer advertises, using counts from connected peers.
+- **Per-peer request cap.** Each peer tracks outstanding requests by piece and block, and can pipeline across pieces. Disconnecting releases its unfinished reservations for other peers.
+- **Verification and file I/O.** PieceManager checks the assembled piece against the torrent's SHA-1 digest before writing it across file boundaries. Verified files are reused on startup, including when the entire torrent is already present.
+- **Progress logging.** Startup logs the effective request settings and verified piece count. Transfer logs show elapsed time, aggregate and per-FD receive rates, active sending peers, and ETA.
+
+## Resource and throughput model
+
+Defaults are set in [download_config.h](app_v2/download_config.h). Rebuild to change block size. Set `TORRENT_REQUEST_WINDOW` to override the request count for a run.
+
+| Setting | Default |
+|---|---:|
+| Request block size | 16 KiB |
+| Outstanding requests per peer | 64 |
+| Runtime request-window range | 1–256 |
+| I/O workers | 2 |
+
+The per-peer payload budget is **block size × request window**, or **1 MiB** by default. This bounds requested data in flight per peer. Process memory also includes active-piece buffers, socket buffers, and queued messages. Each active-piece buffer is sized to that piece.
+
+At a fixed payload budget, 16 KiB blocks require one quarter as many request/reply pairs as 4 KiB blocks. For example, **4 KiB × 256** and **16 KiB × 64** both allow 1 MiB in flight. The larger blocks reduce message parsing and scheduler operations. The code currently caps outstanding requests per peer. Connection-wide limits and writable-socket idle polling remain areas for further resource tuning.
+
+## Verified run
+
+The 16 KiB × 64 configuration reached **5.33 MiB/s peak** on the 421 MiB Big Buck Bunny fixture. The fresh run verified **826 of 842 pieces** before stalling and was stopped at **191.36 s**. A restart reused the verified pieces and finished the remaining 16 in **38.86 s**, with exit status 0. Combined client runtime was **230.22 s**, excluding time between runs. These observations describe one public-swarm run.
+
+```text
+Startup check: 826/842 pieces verified on disk
+Download complete | 842 pieces verified | 441396871 bytes verified on disk
+Exit status 0 | Elapsed 38.86s
 ```
 
----
-
-## Running
-
-```bash
-./torrent <path-to-torrent-file>
-```
-
-Example:
-
-```bash
-./torrent ubuntu.torrent
-```
-
----
-
-## Example Output
-
-```
-Connecting to tracker...
-
-Tracker returned 2 peers.
-
-Connecting to peer 192.168.29.49...
-Handshake successful.
-
-Received bitfield.
-Sending Interested message...
-Received Unchoke.
-
-Downloading...
-
-Piece 1 completed
-Piece 2 completed
-Piece 3 completed
-...
-
-Download complete.
-```
-
----
-
-## Current Limitations
-
-- Single-file torrents only
-- HTTP trackers only
-- Basic sequential piece selection
-- No upload/seeding support
-- No resume support
-- No magnet links
-- No DHT or Peer Exchange (PEX)
-
----
-
-## Future Improvements
-
-- Piece SHA-1 verification
-- Multi-peer piece scheduling
-- Rarest-first piece selection
-- End-game mode
-- Upload / Seeding
-- Resume support
-- UDP tracker support
-- Magnet links
-- DHT
-- Peer Exchange (PEX)
-- Bandwidth throttling
-
----
-
-## Learning Objectives
-
-This project was built to understand and implement the BitTorrent protocol from the ground up rather than using an existing BitTorrent library. It covers:
-
-- Binary protocol implementation
-- TCP socket programming
-- HTTP networking
-- File systems
-- Multithreading
-- Hashing and integrity checking
-- Distributed systems concepts
-- Concurrent programming
-
----
-
-## License
-
-This project is licensed under the MIT License.
+For a configuration comparison, use the same build flags and torrent, a separate empty output directory for each run, and the same network conditions. Record block size, window, elapsed time, verified bytes, exit status, throughput and peak RSS. Keep interrupted and resumed phases visible in the results.

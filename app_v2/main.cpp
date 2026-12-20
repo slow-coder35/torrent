@@ -1,23 +1,24 @@
 #include "torrent_client.h"
-#include "torrent_session.h"
 
+#include <exception>
+#include <iostream>
 #include <string>
-#include<iostream>
-#include<stdlib.h>
 
+int main(int argc, char* argv[])
+{
+    if (argc > 2) {
+        std::cerr << "Usage: " << argv[0] << " [file.torrent]\n";
+        return 2;
+    }
 
-int main(int argc,char* argv[]){
+    std::string path = argc == 2 ? argv[1] : "BigBuckBunny_124_archive.torrent";
+    try {
+        torrent_client client;
+        client.download(path);
+    } catch (const std::exception& error) {
+        std::cerr << "Download failed: " << error.what() << '\n';
+        return 1;
+    }
 
-    // if(argc!=3) return -1;
-    torrent_client client; 
-    // std::string command=argv[1];
-    // if(command=="download"){
-    //     std::string path=argv[2];
-    //     client.download(path);
-    // }
-    std::string path= "NODE - The Last Favor of the Antarii [FitGirl Repack].torrent";
-    client.download(path);
-
-return 0;
-
+    return 0;
 }

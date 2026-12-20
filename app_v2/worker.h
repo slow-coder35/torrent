@@ -35,7 +35,7 @@ public:
 
     int count()
     {
-        return connected_peers.size();
+        return connection_count.load();
     }
 
 
@@ -60,15 +60,29 @@ public:
                     continue;
                 }
 
-                if(events[i].events & EPOLLOUT){
+                const auto flags = events[i].events;
+                if (flags & EPOLLIN) {
+                    it->second->on_recv();
+                }
+
+                if (!it->second->disconnected() &&
+                    !(flags & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) &&
+                    (flags & EPOLLOUT)) {
                     it->second->flush_send_buffer();
                 }
 
-                if(events[i].events & EPOLLIN){
-                it->second->on_recv();
+                if (it->second->disconnected() ||
+                    (flags & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))) {
+                    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, sock_fd, nullptr);
+                    connected_peers.erase(it);
+                    --connection_count;
                 }
-
             }
+
+            for (auto& entry : connected_peers) {
+                entry.second->request_piece();
+            }
+
         }
     }
 
@@ -101,15 +115,21 @@ private:
     std::thread thread_;
     int epoll_fd{-1};
 
-    bool running{true};
+    std::atomic<bool> running{true};
+    std::atomic<int> connection_count{0};
 
     void process_commands()
     {   
         
-        while (!commands.empty())
-        {   
-
-            auto current = std::move(commands.front());
+        while (true)
+        {
+            command current;
+            {
+                std::lock_guard<std::mutex> guard(commands_mtx);
+                if (commands.empty()) return;
+                current = std::move(commands.front());
+                commands.pop();
+            }
             
             switch (current.type)
             {
@@ -118,13 +138,17 @@ private:
                 // std::cout<<" peer recieved in worker\n";
                 
                 epoll_event ev{};
-                ev.events = EPOLLIN | EPOLLOUT;
+                ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
                 ev.data.fd = current.peer_connection->sockfd();
                 
 
-                int ret=epoll_ctl(epoll_fd, EPOLL_CTL_ADD, current.peer_connection->sockfd(), &ev);
-                if(ret==-1) perror("epoll_ctl\n");
-                connected_peers.insert({current.peer_connection->sockfd(), std::move(current.peer_connection)});
+                const int fd = current.peer_connection->sockfd();
+                if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev) == -1) {
+                    perror("epoll_ctl");
+                    break;
+                }
+                connected_peers.emplace(fd, std::move(current.peer_connection));
+                ++connection_count;
                 break;
             }
 
@@ -139,7 +163,6 @@ private:
                 break;
             }
             }
-            commands.pop();
         }
     }
 };
