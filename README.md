@@ -14,7 +14,7 @@ cmake --build build --parallel
 
 Pass the path to a local `.torrent` file as the argument. Quote paths that contain spaces. Downloaded files are saved in the current directory. To resume, stop the client with Ctrl+C and rerun the same command from the same directory.
 
-Request settings are defined in [download_config.h](app_v2/download_config.h). Set `TORRENT_REQUEST_WINDOW` to override the default number of outstanding requests per peer.
+Request settings are defined in [download_config.h](src/download_config.h). Set `TORRENT_REQUEST_WINDOW` to override the default number of outstanding requests per peer.
 
 ## Features
 

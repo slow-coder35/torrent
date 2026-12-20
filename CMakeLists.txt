@@ -5,9 +5,9 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
 add_executable(torrent
-    app_v2/main.cpp
-    app_v2/file_io.cpp
-    app_v2/peerconnection.cpp
+    src/main.cpp
+    src/file_io.cpp
+    src/peerconnection.cpp
 )
 
 target_compile_features(torrent PRIVATE cxx_std_17)
