@@ -18,6 +18,7 @@ Request settings are defined in [download_config.h](app_v2/download_config.h). S
 
 ## Features
 
+- Lightweight Linux client with a 188 KiB x86-64 release executable.
 - Single-file and multi-file BitTorrent v1 downloads.
 - Tracker discovery, nonblocking TCP connections, and BitTorrent handshakes with info-hash validation.
 - Two epoll workers that download blocks from multiple peers in parallel.
