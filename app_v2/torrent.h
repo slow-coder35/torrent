@@ -39,16 +39,14 @@ public:
         assign_piece_length(info_root);
         // assign piecehash
         assign_sha1_pieces(info_root);
-        
-            for (auto c : file_list_)
-            {
-                total_size_ += c.size;
-            }
-            
 
-        total_pieces_ = (total_size_ + piece_length_ - 1) / piece_length_;
-
- 
+        if (piece_length_ == 0) {
+            throw std::runtime_error("Torrent piece length must be positive");
+        }
+        for (const auto& entry : file_list_) {
+            total_size_ += entry.size;
+        }
+        total_pieces_ = total_size_ / piece_length_ + (total_size_ % piece_length_ != 0);
     }
 
     bool multifile() const
@@ -190,11 +188,9 @@ private:
             file file_;
             multi_file = false;
             file_.size = std::get<bencodeint>(info_root["length"].value);
-            total_size_=file_.size;
             file_.path = std::get<bencodestring>(info_root["name"].value);
             file_.begin=0;
             file_.end=file_.size;
-            total_pieces_=(total_size_+piece_length_-1)/piece_length_;
             file_list_.push_back(file_);
         }
     }
